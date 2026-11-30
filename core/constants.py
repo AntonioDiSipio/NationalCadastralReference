@@ -1,6 +1,7 @@
-# NCR/core/constants.py
+# ncr/core/constants.py
 
 BASE_URL_AE = "https://wfs.cartografia.agenziaentrate.gov.it/inspire/wfs/GetDataset.php?dataset="
+CRS_OUTPUT = "EPSG:25833"
 
 # Dizionario NOME REGIONE DISPLAY -> PARAMETRO FILE ZIP UFFICIALE
 DATASETS_REGIONI = {

@@ -1,13 +1,45 @@
 <!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>
-<qgis labelsEnabled="1" layerType="Vector" styleCategories="Symbology|Labeling" version="4.0.0-Norrköping">
+<qgis autoRefreshMode="Disabled" autoRefreshTime="0" hasScaleBasedVisibilityFlag="1" labelsEnabled="1" layerType="Vector" maxScale="0" minScale="25000" simplifyAlgorithm="0" simplifyDrawingHints="1" simplifyDrawingTol="1" simplifyLocal="1" simplifyMaxScale="1" styleCategories="Symbology|Labeling|Rendering" symbologyReferenceScale="-1" version="4.2.3-Belém do Pará">
   <renderer-v2 enableorderby="0" forceraster="0" referencescale="-1" symbollevels="0" type="RuleRenderer">
     <rules key="{ac68c550-de7c-4395-9a62-b375d2cd5b3d}">
-      <rule filter="ELSE" key="{61c6b017-5de1-457f-a574-591439fdab81}" label="Particelle" symbol="0"/>
-      <rule description="per le strade" filter="&quot;particella&quot; LIKE '%STRAD%'" key="{9f078fdb-feea-4993-a308-449a60ff55f7}" label="Strade" symbol="1"/>
-      <rule description="per evidenziare acque" filter="&quot;particella&quot; LIKE '%ACQUA%'" key="{69e66676-aca9-41b7-8e5b-bee34516f7cc}" label="Acque" symbol="2"/>
+      <rule filter="is_selected()" key="{1ac59c53-3971-46f9-b791-77620077aec4}" label="Particelle selezionate" symbol="0"/>
+      <rule filter="ELSE" key="{61c6b017-5de1-457f-a574-591439fdab81}" label="Particelle" symbol="1"/>
+      <rule description="per le strade" filter="&quot;particella&quot; LIKE '%STRAD%'" key="{9f078fdb-feea-4993-a308-449a60ff55f7}" label="Strade" symbol="2"/>
+      <rule description="per evidenziare acque" filter="&quot;particella&quot; LIKE '%ACQUA%'" key="{69e66676-aca9-41b7-8e5b-bee34516f7cc}" label="Acque" symbol="3"/>
     </rules>
     <symbols>
       <symbol alpha="1" clip_to_extent="1" force_rhr="0" frame_rate="10" is_animated="0" name="0" type="fill">
+        <data_defined_properties>
+          <Option type="Map">
+            <Option name="name" type="QString" value=""/>
+            <Option name="properties"/>
+            <Option name="type" type="QString" value="collection"/>
+          </Option>
+        </data_defined_properties>
+        <layer class="SimpleFill" enabled="1" id="{23c8382d-2dea-4820-a965-669d294d0a8d}" locked="0" pass="1">
+          <Option type="Map">
+            <Option name="border_width_map_unit_scale" type="QString" value="3x:0,0,0,0,0,0"/>
+            <Option name="color" type="QString" value="255,238,0,128,rgb:1,0.9327993,0,0.5000076"/>
+            <Option name="joinstyle" type="QString" value="bevel"/>
+            <Option name="offset" type="QString" value="0,0"/>
+            <Option name="offset_map_unit_scale" type="QString" value="3x:0,0,0,0,0,0"/>
+            <Option name="offset_unit" type="QString" value="MapUnit"/>
+            <Option name="outline_color" type="QString" value="0,0,0,255,hsv:0.12238889187574387,0.2529640793800354,0,1"/>
+            <Option name="outline_style" type="QString" value="solid"/>
+            <Option name="outline_width" type="QString" value="0.2"/>
+            <Option name="outline_width_unit" type="QString" value="MapUnit"/>
+            <Option name="style" type="QString" value="no"/>
+          </Option>
+          <data_defined_properties>
+            <Option type="Map">
+              <Option name="name" type="QString" value=""/>
+              <Option name="properties"/>
+              <Option name="type" type="QString" value="collection"/>
+            </Option>
+          </data_defined_properties>
+        </layer>
+      </symbol>
+      <symbol alpha="1" clip_to_extent="1" force_rhr="0" frame_rate="10" is_animated="0" name="1" type="fill">
         <data_defined_properties>
           <Option type="Map">
             <Option name="name" type="QString" value=""/>
@@ -38,7 +70,7 @@
           </data_defined_properties>
         </layer>
       </symbol>
-      <symbol alpha="1" clip_to_extent="1" force_rhr="0" frame_rate="10" is_animated="0" name="1" type="fill">
+      <symbol alpha="1" clip_to_extent="1" force_rhr="0" frame_rate="10" is_animated="0" name="2" type="fill">
         <data_defined_properties>
           <Option type="Map">
             <Option name="name" type="QString" value=""/>
@@ -69,7 +101,7 @@
           </data_defined_properties>
         </layer>
       </symbol>
-      <symbol alpha="1" clip_to_extent="1" force_rhr="0" frame_rate="10" is_animated="0" name="2" type="fill">
+      <symbol alpha="1" clip_to_extent="1" force_rhr="0" frame_rate="10" is_animated="0" name="3" type="fill">
         <data_defined_properties>
           <Option type="Map">
             <Option name="name" type="QString" value=""/>
@@ -306,5 +338,6 @@
   </labeling>
   <blendMode>0</blendMode>
   <featureBlendMode>0</featureBlendMode>
+  <layerOpacity>1</layerOpacity>
   <layerGeometryType>2</layerGeometryType>
 </qgis>

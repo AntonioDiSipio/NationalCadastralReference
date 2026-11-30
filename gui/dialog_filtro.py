@@ -1,25 +1,64 @@
-# NCR/gui/dialog_filtro.py
+# ncr/gui/dialog_filtro.py
 
 import os
-import io
 import zipfile 
 from qgis.PyQt.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QCompleter,
                              QComboBox, QLineEdit, QPushButton, QFormLayout, 
-                             QRadioButton, QFileDialog, QGroupBox, QLabel, QMessageBox, QButtonGroup)
+                             QRadioButton, QFileDialog, QGroupBox, QLabel, QMessageBox, QButtonGroup, QProgressBar)
 from qgis.PyQt.QtCore import Qt
 from qgis.core import QgsMessageLog, Qgis, QgsApplication, QgsTask
 from qgis.utils import iface
 
 from ..core.constants import DATASETS_REGIONI, BASE_URL_AE
-from ..core.downloader import DownloadTask
+from ..core.archivi import apri_zip_annidato
+from ..core.downloader import DownloadTask, get_cache_dir, percorso_cache_regione
+from ..processing.extractor_feature import is_layer_cadastral_parcel
+from ..processing.extractor_gml import crea_progress, ProcessoAnnullato
+
+_indici_comuni = {}
+
+def indice_comuni_zip(zip_path, provincia=None):
+    percorso = os.path.normcase(os.path.abspath(zip_path))
+    stat = os.stat(zip_path)
+    with zipfile.ZipFile(zip_path, "r") as main_zip:
+        province_zips = [info for info in main_zip.infolist() if info.filename.lower().endswith(".zip")]
+        firma = (stat.st_size, stat.st_mtime_ns,
+                 tuple((info.filename, info.CRC, info.file_size, info.compress_size) for info in province_zips))
+        precedente = _indici_comuni.get(percorso)
+        comuni_per_provincia = precedente[1].copy() if precedente and precedente[0] == firma else {}
+
+        da_aggiungere = {}
+        for info in province_zips:
+            prov_code = os.path.basename(info.filename)[:-4].upper()
+            if provincia and provincia != "ALL" and prov_code != provincia:
+                continue
+            if prov_code in comuni_per_provincia:
+                continue
+            comuni = da_aggiungere.setdefault(prov_code, set())
+            with apri_zip_annidato(main_zip, info) as prov_zip:
+                for comune_file in prov_zip.namelist():
+                    if comune_file.lower().endswith(".zip"):
+                        nome_clean = os.path.basename(comune_file).replace(".zip", "").replace(".ZIP", "")
+                        parti = nome_clean.split("_")
+                        codice_belfiore = parti[0] if len(parti[0]) == 4 else nome_clean
+                        nome_comune = " ".join(parti[1:]) if len(parti) > 1 else nome_clean
+                        label = f"{nome_comune} ({codice_belfiore})" if len(parti) > 1 else nome_clean
+                        comuni.add((label, codice_belfiore))
+        stat_finale = os.stat(zip_path)
+        if (stat.st_size, stat.st_mtime_ns) != (stat_finale.st_size, stat_finale.st_mtime_ns):
+            raise OSError(f"L'archivio regionale è cambiato durante la lettura: {zip_path}")
+    comuni_per_provincia.update(da_aggiungere)
+    _indici_comuni[percorso] = (firma, comuni_per_provincia)
+    return comuni_per_provincia
 
 class DialogFiltroCatastoAvanzato(QDialog):
-    def __init__(self, record_estratta, layer_destinazione_disponibili, parent=None):
+    def __init__(self, record_estratta, layer_destinazione_disponibili, parent=None, carica_record=None):
         super().__init__(parent)
-        self.setWindowTitle("NCR - Selezione e Filtro Particelle Catastali")
+        self.setWindowTitle("ncr - Selezione e Filtro Particelle Catastali")
         self.resize(560, 640)
         
         self.records = record_estratta
+        self.carica_record = carica_record
         self.layer_destinazione_disponibili = layer_destinazione_disponibili
         
         layout = QVBoxLayout()
@@ -64,6 +103,19 @@ class DialogFiltroCatastoAvanzato(QDialog):
         self.combo_comune_bulk.setCompleter(completer)
 
         form_mod_a.addRow("1. Seleziona Regione:", regione_layout)
+        self.stato_download = QLabel()
+        self.stato_download.setWordWrap(True)
+        self.stato_download.hide()
+        self.progresso_download = QProgressBar()
+        self.progresso_download.hide()
+        self.btn_annulla_download = QPushButton("Annulla download")
+        self.btn_annulla_download.clicked.connect(self.annulla_download_regione)
+        self.btn_annulla_download.hide()
+        progresso_layout = QHBoxLayout()
+        progresso_layout.addWidget(self.progresso_download)
+        progresso_layout.addWidget(self.btn_annulla_download)
+        form_mod_a.addRow(self.stato_download)
+        form_mod_a.addRow(progresso_layout)
         form_mod_a.addRow("2. Provincia:", self.combo_provincia)
         form_mod_a.addRow("3. Comune da estrarre:", self.combo_comune_bulk)
 
@@ -112,7 +164,7 @@ class DialogFiltroCatastoAvanzato(QDialog):
         form_out = QFormLayout()
 
         self.radio_nuovo = QRadioButton("Esporta su GeoPackage (vuoto per layer temporaneo):")
-        self.radio_aggiorna = QRadioButton("Aggiorna/Unisci a layer esistente in QGIS:")
+        self.radio_aggiorna = QRadioButton("Aggiorna/Unisci a layer esistente in QGIS (anche GeoPackage):")
         self.radio_nuovo.setChecked(True)
 
         gpkg_layout = QHBoxLayout()
@@ -133,11 +185,21 @@ class DialogFiltroCatastoAvanzato(QDialog):
             self.radio_aggiorna.setEnabled(False)
             self.combo_layer_target.addItem("Nessun layer idoneo trovato", None)
 
+        # Destinazione dei fogli di mappa (solo Modulo A), stessa logica delle particelle
+        self.combo_layer_fogli = QComboBox()
+        self.combo_layer_fogli.setEnabled(False)
+        self.combo_layer_fogli.addItem("Nuovo layer fogli (automatico)", None)
+        for lyr in self.layer_destinazione_disponibili or []:
+            self.combo_layer_fogli.addItem(lyr.name(), lyr)
+            if lyr.name().lower().endswith("fogli di mappa"):
+                self.combo_layer_fogli.setCurrentIndex(self.combo_layer_fogli.count() - 1)
+
         self.radio_nuovo.toggled.connect(self.gestisci_toggle_output)
 
         form_out.addRow(self.radio_nuovo)
         form_out.addRow("File GPKG:", gpkg_layout)
         form_out.addRow(self.radio_aggiorna, self.combo_layer_target)
+        form_out.addRow("Layer fogli di mappa (Modulo A):", self.combo_layer_fogli)
 
         box_output.setLayout(form_out)
         layout.addWidget(box_output)
@@ -174,13 +236,30 @@ class DialogFiltroCatastoAvanzato(QDialog):
         # Se l'utente sta provando a selezionare il Modulo B, controlla subito il layer attivo
         if not is_a:
             active_layer = iface.activeLayer()
-            if not active_layer or active_layer.name() != "CP:CadastralParcel":
+            if not is_layer_cadastral_parcel(active_layer):
                 QMessageBox.critical(self, "Errore Modulo B", "Per usare il Modulo B, è necessario selezionare il layer WFS dell'Agenzia delle Entrate (CP:CadastralParcel) prima di aprire questo pannello.")
                 self.radio_modulo_a.setChecked(True) # Forza il ritorno al Modulo A
                 return
+            if self.carica_record is not None:
+                progress = crea_progress(self, titolo="ncr - Lettura filtri")
+                try:
+                    self.records = self.carica_record(active_layer, progress)
+                except ProcessoAnnullato:
+                    iface.messageBar().pushMessage("ncr", "Lettura dei filtri annullata.", Qgis.Warning, 5)
+                    self.radio_modulo_a.setChecked(True)
+                    return
+                except Exception as e:
+                    QgsMessageLog.logMessage(f"Errore durante la scansione del layer: {e}", "ncr", Qgis.Warning)
+                    QMessageBox.critical(self, "Errore Modulo B", f"Impossibile leggere i filtri dal layer: {e}")
+                    self.radio_modulo_a.setChecked(True)
+                    return
+                finally:
+                    progress.close()
+                self.carica_record = None
+                self.popola_comuni()
 
         self.combo_regione.setEnabled(is_a)
-        self.btn_download_regione.setEnabled(is_a)
+        self.btn_download_regione.setEnabled(is_a and self.download_task is None)
         self.combo_provincia.setEnabled(is_a)
         self.combo_comune_bulk.setEnabled(is_a)
 
@@ -202,14 +281,24 @@ class DialogFiltroCatastoAvanzato(QDialog):
         self.input_gpkg_path.setEnabled(checked)
         self.btn_browse_gpkg.setEnabled(checked)
         self.combo_layer_target.setEnabled(not checked)
+        self.combo_layer_fogli.setEnabled(not checked)
+
+    def done(self, result):
+        if self.download_task is not None:
+            self.annulla_download_regione()
+            iface.messageBar().pushMessage(
+                "Download", "Attendere il termine dell'annullamento prima di chiudere la finestra.",
+                Qgis.Warning, 5)
+            return
+        super().done(result)
 
     def _get_cache_dir(self):
-        base_dir = os.path.dirname(os.path.dirname(__file__))
-        cache_dir = os.path.join(base_dir, "cache_downloads")
-        os.makedirs(cache_dir, exist_ok=True)
-        return cache_dir
+        return get_cache_dir()
 
     def avvia_download_regione(self):
+        if self.download_task is not None:
+            iface.messageBar().pushMessage("Download", "È già in corso un download regionale.", Qgis.Warning, 5)
+            return
         zip_filename = self.combo_regione.currentData()
         regione_nome = self.combo_regione.currentText()
         if not zip_filename: return
@@ -222,6 +311,12 @@ class DialogFiltroCatastoAvanzato(QDialog):
 
         self.btn_download_regione.setEnabled(False)
         self.btn_download_regione.setText("Download in corso...")
+        self.stato_download.setText(f"Download di {regione_nome} in corso...")
+        self.stato_download.show()
+        self.progresso_download.setRange(0, 0)
+        self.progresso_download.show()
+        self.btn_annulla_download.setEnabled(True)
+        self.btn_annulla_download.show()
 
         # Crea e avvia il task di download in background
         self.download_task = DownloadTask(url, self.file_zip_dest, f"Download di {regione_nome}")
@@ -232,33 +327,46 @@ class DialogFiltroCatastoAvanzato(QDialog):
         iface.messageBar().pushMessage("Download", f"Download di {regione_nome} avviato in background.", level=Qgis.Info, duration=5)
 
     def aggiorna_progresso_download(self, percent):
-        iface.messageBar().pushMessage("Download", f"Scaricamento in corso: {percent}%", level=Qgis.Info, duration=1)
+        self.progresso_download.setRange(0, 100)
+        self.progresso_download.setValue(percent)
+
+    def annulla_download_regione(self):
+        if self.download_task is not None:
+            self.download_task.cancel()
+            self.btn_annulla_download.setEnabled(False)
+            self.stato_download.setText("Annullamento del download in corso...")
 
     def fine_download_regione(self, dest_path, success, error_message):
-        self.btn_download_regione.setEnabled(True)
+        self.download_task = None
+        self.btn_download_regione.setEnabled(self.radio_modulo_a.isChecked())
         self.btn_download_regione.setText("⬇️ Scarica Regione")
+        self.btn_annulla_download.hide()
 
         if success:
+            self.stato_download.setText("Download completato.")
+            self.progresso_download.setRange(0, 100)
+            self.progresso_download.setValue(100)
             QMessageBox.information(self, "Download Completato", f"Dataset scaricato con successo in:\n{dest_path}")
             self.aggiorna_province_bulk()
         else:
-            if "canceled" not in error_message.lower():
-                QMessageBox.critical(self, "Errore Download", f"Impossibile scaricare l'archivio.\n\nErrore: {error_message}")
-            if os.path.exists(dest_path):
-                try:
-                    os.remove(dest_path)
-                except OSError:
-                    pass
-        self.download_task = None
+            self.progresso_download.hide()
+            if "canceled" in error_message.lower():
+                self.stato_download.setText("Download annullato; l'eventuale archivio precedente è stato conservato.")
+                iface.messageBar().pushMessage("Download", "Download annullato.", level=Qgis.Warning, duration=5)
+            else:
+                self.stato_download.setText("Download non completato.")
+                dettagli = error_message or "Nessun dettaglio disponibile; consultare il log ncr."
+                QMessageBox.critical(self, "Errore Download", f"Impossibile scaricare l'archivio.\n\nErrore: {dettagli}")
 
     def aggiorna_province_bulk(self):
         zip_filename = self.combo_regione.currentData()
-        zip_path = os.path.join(self._get_cache_dir(), zip_filename) if zip_filename else ""
+        zip_path = percorso_cache_regione(zip_filename) if zip_filename else ""
         
         self.combo_provincia.blockSignals(True)
         self.combo_provincia.clear()
 
         province_trovate = set()
+        errore_lettura = None
 
         if zip_path and os.path.exists(zip_path):
             try:
@@ -270,14 +378,20 @@ class DialogFiltroCatastoAvanzato(QDialog):
                             if len(prov_code) == 2 and prov_code.isalpha():
                                 province_trovate.add(prov_code)
             except Exception as e:
-                QgsMessageLog.logMessage(f"Errore lettura ZIP regionale: {str(e)}", "NCR", Qgis.Warning)
+                errore_lettura = f"{type(e).__name__}: {e}"
+                QgsMessageLog.logMessage(f"Errore lettura ZIP regionale: {str(e)}", "ncr", Qgis.Warning)
 
-        if province_trovate:
+        self.combo_provincia.setToolTip(errore_lettura or "")
+        if errore_lettura:
+            self.combo_provincia.addItem("--- Archivio regionale illeggibile (vedi log ncr) ---", None)
+        elif province_trovate:
             self.combo_provincia.addItem("--- TUTTE LE PROVINCE ---", "ALL")
             for p in sorted(list(province_trovate)):
                 self.combo_provincia.addItem(f"Provincia di {p}", p)
-        else:
+        elif not zip_path or not os.path.exists(zip_path):
             self.combo_provincia.addItem("--- Clicca 'Scarica Regione' ---", None)
+        else:
+            self.combo_provincia.addItem("--- Nessuna provincia trovata nello ZIP ---", None)
 
         self.combo_provincia.blockSignals(False)
         self.aggiorna_comuni_bulk()
@@ -285,45 +399,33 @@ class DialogFiltroCatastoAvanzato(QDialog):
     def aggiorna_comuni_bulk(self):
         zip_filename = self.combo_regione.currentData()
         provincia_sel = self.combo_provincia.currentData()
-        zip_path = os.path.join(self._get_cache_dir(), zip_filename) if zip_filename else ""
+        zip_path = percorso_cache_regione(zip_filename) if zip_filename else ""
 
         self.combo_comune_bulk.blockSignals(True)
         self.combo_comune_bulk.clear()
 
         comuni_trovati = set()
+        errore_lettura = None
 
         if zip_path and os.path.exists(zip_path):
             try:
-                with zipfile.ZipFile(zip_path, 'r') as main_zip:
-                    provincia_zips = [f for f in main_zip.namelist() if f.lower().endswith('.zip')]
-                    
-                    for prov_file in provincia_zips:
-                        prov_code = os.path.basename(prov_file)[:-4].upper()
-                        
-                        if provincia_sel and provincia_sel not in ["ALL", None] and prov_code != provincia_sel:
-                            continue
-
-                        prov_bytes = main_zip.read(prov_file)
-                        with zipfile.ZipFile(io.BytesIO(prov_bytes)) as prov_zip:
-                            for comune_file in prov_zip.namelist():
-                                if comune_file.lower().endswith('.zip'):
-                                    nome_clean = os.path.basename(comune_file).replace('.zip', '').replace('.ZIP', '')
-                                    parti = nome_clean.split('_')
-                                    codice_belfiore = parti[0] if len(parti[0]) == 4 else nome_clean
-                                    nome_comune_leggibile = " ".join(parti[1:]) if len(parti) > 1 else nome_clean
-                                    label_display = f"{nome_comune_leggibile} ({codice_belfiore})" if len(parti) > 1 else nome_clean
-                                    
-                                    comuni_trovati.add((label_display, codice_belfiore))
-
+                indice = indice_comuni_zip(zip_path, provincia_sel)
+                for prov_code, comuni in indice.items():
+                    if not provincia_sel or provincia_sel == "ALL" or prov_code == provincia_sel:
+                        comuni_trovati.update(comuni)
                 lista_ordinata = sorted(list(comuni_trovati), key=lambda x: x[0])
                 for label, cod in lista_ordinata:
                     self.combo_comune_bulk.addItem(label, cod)
 
             except Exception as e:
-                QgsMessageLog.logMessage(f"Errore scansione ricorsiva comuni: {str(e)}", "NCR", Qgis.Warning)
+                errore_lettura = f"{type(e).__name__}: {e}"
+                QgsMessageLog.logMessage(f"Errore scansione ricorsiva comuni: {str(e)}", "ncr", Qgis.Warning)
 
+        self.combo_comune_bulk.setToolTip(errore_lettura or "")
         if self.combo_comune_bulk.count() == 0:
-            if not os.path.exists(zip_path):
+            if errore_lettura:
+                self.combo_comune_bulk.addItem("--- Archivio illeggibile (vedi log ncr) ---", None)
+            elif not os.path.exists(zip_path):
                 self.combo_comune_bulk.addItem("--- Scarica prima la Regione ---", None)
             else:
                 self.combo_comune_bulk.addItem("--- Nessun comune trovato nello ZIP ---", None)
@@ -430,7 +532,8 @@ class DialogFiltroCatastoAvanzato(QDialog):
                 "tipo": "MODULO_A",
                 "zip_filename": self.combo_regione.currentData(),
                 "codice_comune": codice_comune,
-                "nome_layer": nome_layer_formatted
+                "nome_layer": nome_layer_formatted,
+                "provincia": self.combo_provincia.currentData(),
             }
         else:
             return {"tipo": "MODULO_B"}
@@ -444,5 +547,6 @@ class DialogFiltroCatastoAvanzato(QDialog):
             "sviluppo": self.combo_sviluppo.currentData(),
             "particella": self.input_particella.text().strip() if self.input_particella.text().strip() else None,
             "gpkg_path": self.input_gpkg_path.text().strip() if self.radio_nuovo.isChecked() else None,
-            "target_layer": self.combo_layer_target.currentData() if self.radio_aggiorna.isChecked() else None
+            "target_layer": self.combo_layer_target.currentData() if self.radio_aggiorna.isChecked() else None,
+            "target_layer_fogli": self.combo_layer_fogli.currentData() if self.radio_aggiorna.isChecked() else None
         }

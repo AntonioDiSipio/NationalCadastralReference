@@ -2,5 +2,23 @@ __pycache__/
 *.pyc 
 *.pyo 
 *.pyd 
+/cache/
+/cache_downloads/
 *comuni_belfiore_cache* 
 *.cache
+
+# Archivi, temporanei e credenziali
+*.zip
+*.7z
+*.tar.gz
+*.bak
+*.tmp
+*.swp
+*~
+desktop.ini
+Thumbs.db
+.env
+.env.*
+*.pem
+*.key
+credentials.json

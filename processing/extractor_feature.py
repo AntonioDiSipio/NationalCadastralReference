@@ -1,11 +1,15 @@
-# NCR/processing/extractor_feature.py
+# ncr/processing/extractor_feature.py
 
 import os
+import sqlite3
+from contextlib import closing
 from datetime import datetime
-from qgis.core import (QgsProject, QgsVectorLayer, QgsFeature, QgsFields, 
+from pathlib import Path
+from qgis.core import (QgsProject, QgsVectorLayer, QgsFeature, QgsFields, QgsFeatureRequest, QgsFeatureSink,
                      QgsField, QgsMessageLog, Qgis, NULL, QgsVectorFileWriter,
-                     QgsCoordinateTransformContext, QgsMapLayer)
-from qgis.PyQt.QtWidgets import QMessageBox, QProgressDialog
+                     QgsCoordinateTransformContext, QgsCoordinateReferenceSystem, QgsCoordinateTransform,
+                     QgsGeometry, QgsMapLayer, QgsVectorDataProvider)
+from qgis.PyQt.QtWidgets import QApplication, QMessageBox, QProgressDialog
 from qgis.PyQt.QtCore import Qt
 
 try:
@@ -16,17 +20,79 @@ except ImportError:
     FIELD_TYPE_STRING = QMetaType.Type.QString
 
 from ..core.parser import parse_ncr, is_riga_spuria
+from ..core.constants import CRS_OUTPUT
 
 CAMPO_INPUT = "INSPIREID_LOCALID"
 CAMPI_OUTPUT = ["codice_istat", "regione", "provincia", "comune", "sezione", "foglio", "allegato", "sviluppo", "particella"]
 CAMPI_DA_ELIMINARE = ["INSPIREID_NAMESPACE", "LABEL", "ADMINISTRATIVEUNIT", "nationalcadastralreference", "NATIONALCADASTRALREFERENCE", "INSPIREID_LOCALID"]
 
-def applica_stile_qml(layer):
+def valida_layer_destinazione(layer, tipo_geometria, nomi_campi):
+    if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
+        raise ValueError("Il layer di destinazione non è un layer vettoriale valido.")
+    if layer.geometryType() != tipo_geometria:
+        raise ValueError(f"Il tipo di geometria del layer '{layer.name()}' non è compatibile con la sorgente.")
+    if not layer.crs().isValid():
+        raise ValueError(f"Il CRS del layer di destinazione '{layer.name()}' non è valido.")
+    if layer.isEditable():
+        raise ValueError(f"Salvare o annullare le modifiche e chiudere la modifica del layer '{layer.name()}' prima di continuare.")
+    if layer.readOnly():
+        raise ValueError(f"Il layer di destinazione '{layer.name()}' è in sola lettura.")
+    provider = layer.dataProvider()
+    if not provider or not provider.capabilities() & QgsVectorDataProvider.AddFeatures:
+        raise ValueError(f"Il layer di destinazione '{layer.name()}' non consente l'aggiunta di feature.")
+    mancanti = [nome for nome in nomi_campi if layer.fields().lookupField(nome) == -1]
+    if mancanti and not provider.capabilities() & QgsVectorDataProvider.AddAttributes:
+        raise ValueError(f"Il layer di destinazione '{layer.name()}' non consente di aggiungere i campi richiesti: {', '.join(mancanti)}.")
+
+def conferma_sovrascritture(destinazioni, parent=None):
+    esistenti = []
+    for percorso, nome_layer in destinazioni:
+        if not percorso or not os.path.exists(percorso):
+            continue
+        try:
+            uri = Path(percorso).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as connessione:
+                risultato = connessione.execute(
+                    "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = ? COLLATE NOCASE",
+                    (nome_layer,),
+                ).fetchone()
+        except sqlite3.Error as e:
+            raise ValueError(f"Impossibile verificare il GeoPackage '{percorso}': {e}") from e
+        if risultato:
+            esistenti.append(f"{percorso}: {risultato[0]}")
+    if not esistenti:
+        return True
+    testo = "I seguenti layer esistono già e saranno sostituiti:\n\n" + "\n".join(esistenti)
+    testo += "\n\nContinuare?"
+    risposta = QMessageBox.question(parent, "Conferma sovrascrittura GeoPackage", testo,
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No)
+    return risposta == QMessageBox.StandardButton.Yes
+
+def crea_trasformazione(crs_sorgente, crs_destinazione):
+    if not crs_sorgente.isValid() or not crs_destinazione.isValid():
+        raise Exception("Impossibile riproiettare le geometrie: CRS sorgente o destinazione non valido.")
+    if crs_sorgente == crs_destinazione:
+        return None
+    return QgsCoordinateTransform(crs_sorgente, crs_destinazione, QgsProject.instance())
+
+def riproietta_geometria(geometria, trasformazione, riferimento):
+    geometria = QgsGeometry(geometria)
+    if trasformazione:
+        try:
+            esito = geometria.transform(trasformazione)
+        except Exception as e:
+            raise Exception(f"Errore di riproiezione della geometria '{riferimento}': {e}") from e
+        if esito != 0:
+            raise Exception(f"Errore di riproiezione della geometria '{riferimento}' (codice: {esito}).")
+    return geometria
+
+def applica_stile_qml(layer, nomi_stile=None, etichette=True):
     """Applica il file di stile QML forzando Simbologia ed Etichettatura dopo l'aggiunta a QGIS."""
     try:
         base_dir = os.path.dirname(os.path.dirname(__file__))
         # Cerca il file di stile con priorità
-        possible_names = ["stile_particelle.qml", "particelle_style.qml"]
+        possible_names = nomi_stile or ["stile_particelle.qml", "particelle_style.qml"]
         qml_path = None
         for name in possible_names:
             path = os.path.join(base_dir, "styles", name)
@@ -34,23 +100,66 @@ def applica_stile_qml(layer):
                 qml_path = path
                 break
 
-        if os.path.exists(qml_path):
+        if qml_path:
             categories = QgsMapLayer.Symbology | QgsMapLayer.Labeling
             # Applica lo stile. Ignoriamo il valore di ritorno 'res' perché può essere
             # inaffidabile, riportando 'False' anche quando lo stile viene applicato.
             layer.loadNamedStyle(qml_path, categories)
-            QgsMessageLog.logMessage(f"Tentativo di applicare lo stile QML da: {qml_path}", "NCR", Qgis.Info)
+            QgsMessageLog.logMessage(f"Tentativo di applicare lo stile QML da: {qml_path}", "ncr", Qgis.Info)
             
-            layer.setLabelsEnabled(True)
+            if etichette:
+                layer.setLabelsEnabled(True)
             layer.triggerRepaint()
         else:
-            QgsMessageLog.logMessage(f"Nessun file di stile QML trovato nella cartella 'styles'. Stile ignorato.", "NCR", Qgis.Warning)
+            QgsMessageLog.logMessage(f"Nessun file di stile QML trovato nella cartella 'styles'. Stile ignorato.", "ncr", Qgis.Warning)
     except Exception as e:
-        QgsMessageLog.logMessage(f"Errore durante l'applicazione dello stile QML: {str(e)}", "NCR", Qgis.Warning)
+        QgsMessageLog.logMessage(f"Errore durante l'applicazione dello stile QML: {str(e)}", "ncr", Qgis.Warning)
 
 def ottieni_layer_memoria_esistenti(layer_corrente_id):
     return [lyr for l_id, lyr in QgsProject.instance().mapLayers().items() 
             if l_id != layer_corrente_id and isinstance(lyr, QgsVectorLayer)]
+
+def is_layer_cadastral_parcel(layer):
+    if not isinstance(layer, QgsVectorLayer):
+        return False
+    nome_layer = layer.name().strip().casefold()
+    return nome_layer in {"cadastralparcel", "cp:cadastralparcel"}
+
+def aggiungi_features_veloce(provider, features):
+    """Inserisce le feature in blocco con FastInsert (evita il recupero degli id, lento su GPKG)."""
+    try:
+        flag = QgsFeatureSink.Flag.FastInsert
+    except AttributeError:
+        flag = QgsFeatureSink.FastInsert
+    esito = provider.addFeatures(features, flag)
+    return esito[0] if isinstance(esito, tuple) else bool(esito)
+
+def leggi_riferimenti_esistenti(layer, nome_campo, con_geometrie=False):
+    """Legge i riferimenti già presenti leggendo solo i dati necessari."""
+    idx = layer.fields().lookupField(nome_campo)
+    riferimenti, geometrie = set(), set()
+    richiesta = QgsFeatureRequest()
+    if not con_geometrie:
+        try:
+            richiesta.setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        except AttributeError:
+            richiesta.setFlags(QgsFeatureRequest.NoGeometry)
+    richiesta.setSubsetOfAttributes([idx] if idx != -1 else [])
+    for f in layer.getFeatures(richiesta):
+        if idx != -1:
+            val = f.attribute(idx)
+            if val and val != NULL:
+                riferimenti.add(str(val).strip().upper())
+        if con_geometrie and f.hasGeometry():
+            geometrie.add(bytes(f.geometry().asWkb()))
+    return riferimenti, geometrie
+
+def formatta_scarti(scarti, limite=500):
+    """Elenco testuale 'riferimento: motivo' degli scarti per errore (troncato al limite)."""
+    righe = [f"{rif}: {motivo}" for rif, motivo in scarti[:limite]]
+    if len(scarti) > limite:
+        righe.append(f"... altri {len(scarti) - limite} scarti (vedi il log ncr)")
+    return "\n".join(righe)
 
 def assicura_campi_output(target_layer):
     prov = target_layer.dataProvider()
@@ -58,9 +167,12 @@ def assicura_campi_output(target_layer):
     campi_da_aggiungere = CAMPI_OUTPUT.copy()
     if "timestamp" not in campi_esistenti:
         campi_da_aggiungere.insert(0, "timestamp") # Aggiungiamo il timestamp se manca
+    if "inspireid_localid" not in campi_esistenti:
+        campi_da_aggiungere.insert(0, "inspireid_localid")
     nuovi = [QgsField(nome, FIELD_TYPE_STRING) for nome in campi_da_aggiungere if nome.lower() not in campi_esistenti]
     if nuovi:
-        prov.addAttributes(nuovi)
+        if not prov.addAttributes(nuovi):
+            raise ValueError(f"Impossibile aggiungere i campi richiesti al layer '{target_layer.name()}'.")
         target_layer.updateFields()
 
 def esegui_estrazione(source_layer, filtri):
@@ -70,7 +182,7 @@ def esegui_estrazione(source_layer, filtri):
         raise Exception("Layer sorgente non valido o non specificato.")
 
     # Controllo bloccante: il Modulo B deve operare solo sul layer WFS dell'AdE
-    if source_layer.name() != "CP:CadastralParcel":
+    if not is_layer_cadastral_parcel(source_layer):
         raise Exception("MODULO B: Selezionare il layer WFS dell'Agenzia delle Entrate (CP:CadastralParcel) prima di avviare l'estrazione.")
 
     comune_f = filtri.get("comune")
@@ -81,17 +193,25 @@ def esegui_estrazione(source_layer, filtri):
     particella_f = filtri.get("particella")
     gpkg_path = filtri.get("gpkg_path")
     target_layer_selezionato = filtri.get("target_layer")
+    if target_layer_selezionato and target_layer_selezionato.id() == source_layer.id():
+        raise Exception("MODULO B: il layer di destinazione non può coincidere con il layer sorgente.")
+    if target_layer_selezionato:
+        valida_layer_destinazione(target_layer_selezionato, source_layer.geometryType(),
+                                   ["inspireid_localid", "timestamp"] + CAMPI_OUTPUT)
 
     # --- Inizio Logica Modulo B ---
 
     # 1. Preparazione del layer temporaneo di staging
+    crs_destinazione = (target_layer_selezionato.crs() if target_layer_selezionato
+                        else QgsCoordinateReferenceSystem(CRS_OUTPUT))
+    trasformazione = crea_trasformazione(source_layer.crs(), crs_destinazione)
     geom_type = source_layer.geometryType()
     geom_str = "Polygon"
     if geom_type == Qgis.GeometryType.Point: geom_str = "Point"
     elif geom_type == Qgis.GeometryType.Line: geom_str = "LineString"
     
-    uri = f"{geom_str}?crs={source_layer.crs().authid()}"
-    temp_mem_layer = QgsVectorLayer(uri, "temp_extract", "memory")
+    temp_mem_layer = QgsVectorLayer(geom_str, "temp_extract", "memory")
+    temp_mem_layer.setCrs(crs_destinazione)
     
     campi_sorgente_filtrati = [f for f in source_layer.fields() if f.name() not in CAMPI_DA_ELIMINARE]
     temp_mem_layer.dataProvider().addAttributes(campi_sorgente_filtrati)
@@ -108,39 +228,71 @@ def esegui_estrazione(source_layer, filtri):
     # 2. Controllo duplicati: crea un set di chiavi e geometrie già presenti
     riferimenti_gia_nel_target, geometrie_gia_nel_target = set(), set()
     if target_layer_selezionato:
-        idx_input_dest = target_layer_selezionato.fields().lookupField(CAMPO_INPUT)
-        for f in target_layer_selezionato.getFeatures():
-            if idx_input_dest != -1 and f[idx_input_dest] and f[idx_input_dest] != NULL:
-                riferimenti_gia_nel_target.add(str(f[idx_input_dest]).strip().upper())
-            if f.hasGeometry():
-                geometrie_gia_nel_target.add(f.geometry().asWkt())
+        riferimenti_gia_nel_target, geometrie_gia_nel_target = leggi_riferimenti_esistenti(
+            target_layer_selezionato, CAMPO_INPUT, con_geometrie=True)
 
     # 3. Ciclo di estrazione e filtraggio
-    total = source_layer.featureCount() if source_layer.featureCount() > 0 else 100
-    progress = QProgressDialog("Modulo B: Elaborazione ed estrazione particelle...", "Annulla", 0, total, iface.mainWindow())
+    total = source_layer.featureCount()
+    total = total if total > 0 else 0
+    progress = QProgressDialog("Modulo B: lettura e filtro delle particelle...", "Annulla", 0, total, iface.mainWindow())
     try:
         progress.setWindowModality(Qt.WindowModality.WindowModal)
     except AttributeError:
         progress.setWindowModality(Qt.WindowModal)
-    progress.setWindowTitle("NCR - Estrazione Catastale")
+    progress.setWindowTitle("ncr - Estrazione Catastale")
+    progress.setAutoClose(False)
+    progress.setAutoReset(False)
     progress.show()
 
     nuove_features = []
+    numero_nuove = 0
+
+    def salva_blocco_staging():
+        if nuove_features:
+            if not aggiungi_features_veloce(temp_mem_layer.dataProvider(), nuove_features):
+                raise RuntimeError("Impossibile salvare le feature nel layer temporaneo di elaborazione.")
+            nuove_features.clear()
+
     timestamp_elaborazione = datetime.now().isoformat(sep=' ', timespec='seconds')
     totale_scartati = 0
+    scarti_errore = []
     idx_input_src = source_layer.fields().lookupField(CAMPO_INPUT)
 
+    # Indici dei campi calcolati una sola volta, fuori dal ciclo
+    campi_temp = temp_mem_layer.fields()
+    mappa_campi_sorgente = [(s.name(), campi_temp.lookupField(s.name())) for s in campi_sorgente_filtrati]
+    mappa_campi_sorgente = [(n, i) for n, i in mappa_campi_sorgente if i != -1]
+    idx_inspire_out = campi_temp.lookupField("inspireid_localid")
+    idx_timestamp_out = campi_temp.lookupField("timestamp")
+
+    annullato = False
     for i, feat in enumerate(source_layer.getFeatures()):
-        if progress.wasCanceled(): break
-        progress.setValue(i)
+        if i % 200 == 0:
+            if total and i >= total:
+                total = 0
+                progress.setRange(0, 0)
+            progress.setLabelText(f"Modulo B: {i} elementi letti...")
+            if total:
+                progress.setValue(i)
+            QApplication.processEvents()
+            if progress.wasCanceled():
+                annullato = True
+                break
 
         if is_riga_spuria(feat):
             totale_scartati += 1
+            scarti_errore.append((str(feat[idx_input_src]) if idx_input_src != -1 else f"fid {feat.id()}", "riga tecnica/spuria"))
             continue
 
         ref = feat[idx_input_src] if idx_input_src != -1 else None
         ref_clean = str(ref).strip().upper() if ref and ref != NULL else ""
-        geom_wkt = feat.geometry().asWkt() if feat.hasGeometry() else ""
+        try:
+            geometria = (riproietta_geometria(feat.geometry(), trasformazione, ref_clean or f"fid {feat.id()}")
+                         if feat.hasGeometry() else None)
+        except Exception:
+            progress.close()
+            raise
+        geom_wkt = bytes(geometria.asWkb()) if geometria else b""
 
         is_speciale = any(k in ref_clean for k in ["STRADA", "ACQUA", "AREA", "FABBR"])
         if is_speciale:
@@ -153,6 +305,7 @@ def esegui_estrazione(source_layer, filtri):
         parsed = parse_ncr(ref)
         if not parsed or not parsed.get('is_valid'):
             totale_scartati += 1
+            scarti_errore.append((ref_clean or f"fid {feat.id()}", "riferimento catastale non valido"))
             continue
 
         if comune_f and parsed.get("comune") != comune_f: totale_scartati += 1; continue
@@ -167,15 +320,14 @@ def esegui_estrazione(source_layer, filtri):
             if p_eff != p_dig: totale_scartati += 1; continue
 
         nuova_feat = QgsFeature()
-        nuova_feat.setFields(temp_mem_layer.fields())
-        if feat.hasGeometry(): nuova_feat.setGeometry(feat.geometry())
+        nuova_feat.setFields(campi_temp)
+        if geometria: nuova_feat.setGeometry(geometria)
 
-        for s_field in campi_sorgente_filtrati:
-            d_idx = temp_mem_layer.fields().lookupField(s_field.name())
-            if d_idx != -1: nuova_feat.setAttribute(d_idx, feat.attribute(s_field.name()))
+        for nome_s, d_idx in mappa_campi_sorgente:
+            nuova_feat.setAttribute(d_idx, feat.attribute(nome_s))
         
-        nuova_feat.setAttribute("inspireid_localid", ref)
-        nuova_feat.setAttribute("timestamp", timestamp_elaborazione)
+        nuova_feat.setAttribute(idx_inspire_out, ref)
+        nuova_feat.setAttribute(idx_timestamp_out, timestamp_elaborazione)
 
         for campo_nome, valore in parsed.items():
             if campo_nome in CAMPI_OUTPUT:
@@ -183,16 +335,37 @@ def esegui_estrazione(source_layer, filtri):
                 if d_idx != -1: nuova_feat.setAttribute(d_idx, str(valore) if valore is not None else NULL)
 
         nuove_features.append(nuova_feat)
+        numero_nuove += 1
+        if len(nuove_features) >= 1000:
+            try:
+                salva_blocco_staging()
+            except Exception:
+                progress.close()
+                raise
         if ref_clean: riferimenti_gia_nel_target.add(ref_clean)
         if geom_wkt: geometrie_gia_nel_target.add(geom_wkt)
 
+    QApplication.processEvents()
+    annullato = annullato or progress.wasCanceled()
     progress.close()
-
-    if not nuove_features:
-        QMessageBox.information(iface.mainWindow(), "Risultato", f"Nessuna nuova particella trovata con i filtri impostati.\nScartati/Duplicati: {totale_scartati}")
+    if annullato:
+        iface.messageBar().pushMessage("ncr", "Operazione annullata dall'utente. Nessun dato salvato.",
+                                       Qgis.Warning, 5)
         return
 
-    temp_mem_layer.dataProvider().addFeatures(nuove_features)
+    def mostra_risultato(titolo, testo):
+        if scarti_errore:
+            QgsMessageLog.logMessage("Scartati per errore:\n" + "\n".join(f"{r}: {m}" for r, m in scarti_errore), "ncr", Qgis.Warning)
+        box = QMessageBox(QMessageBox.Icon.Information, titolo, testo + f"\nScartati per errore: {len(scarti_errore)}", parent=iface.mainWindow())
+        if scarti_errore:
+            box.setDetailedText(formatta_scarti(scarti_errore))
+        box.exec()
+
+    if not numero_nuove:
+        mostra_risultato("Risultato", f"Nessuna nuova particella trovata con i filtri impostati.\nScartati/Duplicati: {totale_scartati}")
+        return
+
+    salva_blocco_staging()
     temp_mem_layer.updateExtents()
 
     # 4. Gestione dell'output finale
@@ -207,21 +380,34 @@ def esegui_estrazione(source_layer, filtri):
         assicura_campi_output(target_layer_selezionato)
         
         features_allineate = []
-        for nf in nuove_features:
-            feat_dest = QgsFeature(target_layer_selezionato.fields())
+        campi_dest = target_layer_selezionato.fields()
+        mappa_dest = [(c.name(), campi_dest.lookupField(c.name())) for c in temp_mem_layer.fields()]
+        mappa_dest = [(n, i) for n, i in mappa_dest if i != -1]
+        for nf in temp_mem_layer.getFeatures():
+            feat_dest = QgsFeature(campi_dest)
             if nf.hasGeometry(): feat_dest.setGeometry(nf.geometry())
-            for f_col in temp_mem_layer.fields():
-                idx_d = target_layer_selezionato.fields().lookupField(f_col.name())
-                if idx_d != -1: feat_dest.setAttribute(idx_d, nf.attribute(f_col.name()))
+            for nome_c, idx_d in mappa_dest:
+                feat_dest.setAttribute(idx_d, nf.attribute(nome_c))
             features_allineate.append(feat_dest)
+            if len(features_allineate) >= 2000:
+                if not aggiungi_features_veloce(target_layer_selezionato.dataProvider(), features_allineate):
+                    raise Exception("Errore durante l'aggiunta delle feature al layer di destinazione; "
+                                    "potrebbero essere presenti dati parziali.")
+                features_allineate.clear()
 
-        target_layer_selezionato.dataProvider().addFeatures(features_allineate)
+        if features_allineate and not aggiungi_features_veloce(target_layer_selezionato.dataProvider(), features_allineate):
+            raise Exception("Errore durante l'aggiunta delle feature al layer di destinazione; "
+                            "potrebbero essere presenti dati parziali.")
         target_layer_selezionato.updateExtents()
         applica_stile_qml(target_layer_selezionato)
         dest_layer = target_layer_selezionato
 
     # CASO 2: SALVATAGGIO SU FILE GEOPACKAGE
     elif gpkg_path:
+        if not conferma_sovrascritture([(gpkg_path, nome_layer_dinamico)], iface.mainWindow()):
+            iface.messageBar().pushMessage("ncr", "Operazione annullata dall'utente. Nessun dato salvato.",
+                                           Qgis.Warning, 5)
+            return
         options = QgsVectorFileWriter.SaveVectorOptions()
         options.driverName = "GPKG"
         options.layerName = nome_layer_dinamico
@@ -248,10 +434,10 @@ def esegui_estrazione(source_layer, filtri):
         QgsProject.instance().addMapLayer(temp_mem_layer)
         dest_layer = temp_mem_layer
 
-    QMessageBox.information(
-        iface.mainWindow(), "Completato", 
+    mostra_risultato(
+        "Completato",
         f"Elaborazione Modulo B completata con successo!\n"
         f"Layer: '{dest_layer.name()}'\n"
-        f"Particelle aggiunte: {len(nuove_features)}\n"
+        f"Particelle aggiunte: {numero_nuove}\n"
         f"Scartati/Duplicati: {totale_scartati}"
     )
